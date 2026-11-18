@@ -1,16 +1,29 @@
 import Darwin
 import Foundation
 
+enum DeveloperModeStatus: String, Sendable {
+    case enabled
+    case disabled
+    case unknown
+}
+
 struct Phone: Equatable, Identifiable, Sendable {
     let id: String
     let name: String
     let model: String
     let version: String
     let paired: Bool
-    let developerMode: Bool
+    let developerMode: DeveloperModeStatus
     let wired: Bool
 
-    var canSimulate: Bool { paired && developerMode && wired }
+    var canSimulate: Bool { paired && developerMode == .enabled && wired }
+}
+
+struct PhoneDiscovery: Sendable {
+    static let empty = PhoneDiscovery(phones: [], hasUSBAttachment: false)
+
+    let phones: [Phone]
+    let hasUSBAttachment: Bool
 }
 
 struct Point: Codable, Equatable, Sendable {
@@ -39,22 +52,23 @@ struct DeviceError: LocalizedError {
 }
 
 protocol LocationDeviceTool: Sendable {
-    func phones() throws -> [Phone]
+    func discover() throws -> PhoneDiscovery
     func setLocation(_ point: Point, for id: String) throws
     func clearLocation(for id: String) throws
     func openCurrentLocation(for id: String) throws
 }
 
 struct XcodeDeviceTool: LocationDeviceTool {
-    func phones() throws -> [Phone] {
+    func discover() throws -> PhoneDiscovery {
         let ids = try USBPhones.connectedIDs()
-        guard !ids.isEmpty else { return [] }
+        guard !ids.isEmpty else { return .empty }
 
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString + ".json")
         defer { try? FileManager.default.removeItem(at: file) }
         try run(["list", "devices", "--json-output", file.path], timeout: 5)
-        return try Self.parsePhones(Data(contentsOf: file), usbIDs: ids)
+        let phones = try Self.parsePhones(Data(contentsOf: file), usbIDs: ids)
+        return PhoneDiscovery(phones: phones, hasUSBAttachment: true)
     }
 
     static func parsePhones(_ data: Data, usbIDs: Set<String>) throws -> [Phone] {
@@ -72,8 +86,8 @@ struct XcodeDeviceTool: LocationDeviceTool {
             let previousConnection = device.connectionProperties
             let state = device.properties?.state
             let previousState = device.deviceProperties
-            let developerMode = state?.developerModeStatus?.enabled != nil
-                || previousState?.developerModeStatus == "enabled"
+            let developerMode = state?.developerModeStatus?.value
+                ?? previousState?.developerModeStatus?.value ?? .unknown
 
             return Phone(
                 id: id,
@@ -119,11 +133,13 @@ struct XcodeDeviceTool: LocationDeviceTool {
     }
 
     private func requireWiredPhone(_ id: String) throws -> Phone {
-        guard let phone = try phones().first(where: { $0.id == id }), phone.wired else {
+        guard let phone = try discover().phones.first(where: { $0.id == id }), phone.wired else {
             throw DeviceError("请重新用数据线连接这台 iPhone，再试一次。")
         }
         guard phone.paired else { throw DeviceError("请解锁 iPhone 并信任这台 Mac。") }
-        guard phone.developerMode else { throw DeviceError("请在 iPhone 上开启开发者模式并重启确认。") }
+        guard phone.developerMode == .enabled else {
+            throw DeviceError("请参照连接指引，在 iPhone 上开启开发者模式并重启确认。")
+        }
         return phone
     }
 
@@ -181,18 +197,36 @@ private struct DeviceList: Decodable {
         let transportType: String?
     }
 
-    struct State: Decodable {
-        struct Mode: Decodable {
-            struct Enabled: Decodable {}
-            let enabled: Enabled?
+    struct Mode: Decodable {
+        private enum Key: String, CodingKey {
+            case enabled, disabled
         }
+
+        let value: DeveloperModeStatus
+
+        init(from decoder: Decoder) throws {
+            if let name = try? decoder.singleValueContainer().decode(String.self) {
+                value = DeveloperModeStatus(rawValue: name) ?? .unknown
+            } else if let states = try? decoder.container(keyedBy: Key.self) {
+                switch (states.contains(.enabled), states.contains(.disabled)) {
+                case (true, false): value = .enabled
+                case (false, true): value = .disabled
+                default: value = .unknown
+                }
+            } else {
+                value = .unknown
+            }
+        }
+    }
+
+    struct State: Decodable {
         let name: String?
         let developerModeStatus: Mode?
     }
 
     struct LegacyState: Decodable {
         let name: String?
-        let developerModeStatus: String?
+        let developerModeStatus: Mode?
         let osVersionNumber: String?
     }
 

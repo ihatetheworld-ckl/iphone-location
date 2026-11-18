@@ -18,6 +18,7 @@ struct USBLocationApp: App {
 
 private struct ContentView: View {
     @ObservedObject var device: DeviceController
+    @State private var showingSetupGuide = false
     @State private var point: Point?
     @State private var query = ""
     @State private var matches: [MKMapItem] = []
@@ -40,6 +41,9 @@ private struct ContentView: View {
             Divider()
             map
         }
+        .sheet(isPresented: $showingSetupGuide) {
+            DeviceSetupGuide(device: device)
+        }
     }
 
     private var sidebar: some View {
@@ -57,8 +61,19 @@ private struct ContentView: View {
 
     private var connection: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Label("iPhone", systemImage: "iphone")
-                .font(.headline)
+            HStack {
+                Label("iPhone", systemImage: "iphone")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    showingSetupGuide = true
+                } label: {
+                    Image(systemName: "questionmark.circle")
+                        .accessibilityLabel("连接与开发者模式指引")
+                }
+                .buttonStyle(.borderless)
+                .help("连接与开发者模式指引")
+            }
 
             if device.phones.count > 1 && device.pending == nil {
                 Picker("设备", selection: $device.selectedID) {
@@ -78,11 +93,21 @@ private struct ContentView: View {
                 Text(pending.name).font(.title3.weight(.semibold))
             }
 
-            Label(connectionMessage, systemImage: device.phone?.canSimulate == true
+            let status = device.connectionStatus
+            Label(status.message, systemImage: status == .ready
                   ? "checkmark.circle.fill" : "cable.connector")
                 .font(.callout)
-                .foregroundStyle(device.phone?.canSimulate == true ? Color.green : Color.secondary)
+                .foregroundStyle(status == .ready ? Color.green : Color.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if status != .ready && status != .checking {
+                Button {
+                    showingSetupGuide = true
+                } label: {
+                    Label(status == .developerModeOff || status == .checkingDeveloperMode
+                          ? "开启开发者模式" : "查看连接指引", systemImage: "arrow.right.circle")
+                }
+            }
 
             if let error = device.discoveryError {
                 DisclosureGroup("连接详情") {
@@ -91,18 +116,6 @@ private struct ContentView: View {
                 .font(.caption)
             }
         }
-    }
-
-    private var connectionMessage: String {
-        if device.discoveryError != nil { return "读取 USB 设备失败" }
-        if let phone = device.phone {
-            if !phone.wired { return "等待 Xcode 建立有线连接" }
-            if !phone.paired { return "请解锁 iPhone 并信任这台 Mac" }
-            if !phone.developerMode { return "请在 iPhone 上开启开发者模式" }
-            return "USB 已连接"
-        }
-        if device.pending != nil { return "重新连接这台 iPhone 后可结束模拟" }
-        return device.didScan ? "请用数据线连接并解锁 iPhone" : "正在查找 iPhone…"
     }
 
     private var search: some View {

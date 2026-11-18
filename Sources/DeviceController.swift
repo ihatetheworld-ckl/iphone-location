@@ -1,6 +1,25 @@
 import Combine
 import Foundation
 
+enum ConnectionStatus: Equatable {
+    case checking, disconnected, waitingForXcode, needsTrust, developerModeOff
+    case checkingDeveloperMode, reconnect, unavailable, ready
+
+    var message: String {
+        switch self {
+        case .checking: "正在查找 iPhone…"
+        case .disconnected: "请用数据线连接并解锁 iPhone"
+        case .waitingForXcode: "等待 Xcode 识别有线 iPhone"
+        case .needsTrust: "请解锁 iPhone 并信任这台 Mac"
+        case .developerModeOff: "iPhone 尚未开启开发者模式"
+        case .checkingDeveloperMode: "需要确认 iPhone 的开发者模式"
+        case .reconnect: "请接回原来的 iPhone，以结束模拟"
+        case .unavailable: "无法读取 USB 设备状态"
+        case .ready: "USB 已连接 · 开发者模式已开启"
+        }
+    }
+}
+
 @MainActor
 final class DeviceController: ObservableObject {
     struct Pending: Codable, Equatable {
@@ -8,7 +27,7 @@ final class DeviceController: ObservableObject {
         let name: String
     }
 
-    @Published private(set) var phones: [Phone] = []
+    @Published private var discovery = PhoneDiscovery.empty
     @Published var selectedID = ""
     @Published private(set) var pending: Pending?
     @Published private(set) var appliedPoint: Point?
@@ -41,6 +60,21 @@ final class DeviceController: ObservableObject {
         return phones.first { $0.id == id }
     }
 
+    var phones: [Phone] { discovery.phones }
+
+    var connectionStatus: ConnectionStatus {
+        if discoveryError != nil { return .unavailable }
+        if let phone {
+            if !phone.paired { return .needsTrust }
+            if phone.developerMode == .disabled { return .developerModeOff }
+            if !phone.wired { return .waitingForXcode }
+            return phone.developerMode == .enabled ? .ready : .checkingDeveloperMode
+        }
+        if pending != nil { return .reconnect }
+        if !didScan { return .checking }
+        return discovery.hasUSBAttachment ? .waitingForXcode : .disconnected
+    }
+
     var isBusy: Bool { busyMessage != nil }
     var canSimulate: Bool { !isBusy && phone?.canSimulate == true }
     var canClear: Bool { canSimulate }
@@ -56,14 +90,15 @@ final class DeviceController: ObservableObject {
         guard !isBusy else { return }
         let currentRevision = revision
         let result = await Task.detached(priority: .utility) { [tool] in
-            Result { try tool.phones() }
+            Result { try tool.discover() }
         }.value
         guard !Task.isCancelled, currentRevision == revision else { return }
         didScan = true
         switch result {
-        case .success(let found):
+        case .success(let snapshot):
             discoveryError = nil
-            phones = found
+            discovery = snapshot
+            let found = snapshot.phones
             if let pending {
                 selectedID = pending.id
                 if !found.contains(where: { $0.id == pending.id && $0.wired }) {
@@ -73,7 +108,7 @@ final class DeviceController: ObservableObject {
                 selectedID = found.first?.id ?? ""
             }
         case .failure(let error):
-            phones = []
+            discovery = .empty
             discoveryError = Self.describe(error)
         }
     }
